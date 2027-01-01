@@ -25,14 +25,19 @@ button.main{background:#fff;color:#000}
 svg{display:block;width:26px;height:26px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
 .row{display:flex;gap:12px}.row button{flex:1}
 #msg{margin:0;color:#ff8a80;font-size:15px}#msg:empty{display:none}
-#camera{padding-top:0;justify-content:space-between}
+#camera{padding-top:0}
 #live{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}
-#window{position:relative;height:48%;margin:0 -20px;padding:calc(env(safe-area-inset-top) + 16px) 24px 0;overflow:hidden;background:#000a;-webkit-mask-image:linear-gradient(#000 70%,#0000);mask-image:linear-gradient(#000 70%,#0000);touch-action:none;user-select:none;-webkit-user-select:none}
-#text{font-weight:600;line-height:1.45;letter-spacing:-.01em;text-shadow:0 1px 6px #000;will-change:transform}
-#count{position:absolute;inset:46% 0 auto;text-align:center;font-size:120px;line-height:1.3;font-weight:200;text-shadow:0 2px 24px #000;pointer-events:none}
+#window{--top:calc(env(safe-area-inset-top) + 12vh);position:relative;flex:1;min-height:0;margin:0 -20px;padding:var(--top) 24px 0;overflow:hidden;background:#0008;-webkit-mask-image:linear-gradient(#000 88%,#0000);mask-image:linear-gradient(#000 88%,#0000);line-height:1.45;touch-action:none;user-select:none;-webkit-user-select:none}
+/* marks the line to read */
+#window::before{content:"";position:absolute;left:8px;top:var(--top);width:4px;height:1.45em;border-radius:2px;background:#ff3b30}
+#text{font-weight:600;letter-spacing:-.01em;text-shadow:0 1px 6px #000;will-change:transform}
+#count{position:absolute;inset:35% 0 auto;text-align:center;font-size:120px;line-height:1.3;font-weight:200;text-shadow:0 2px 24px #000;pointer-events:none}
 #bottom{position:relative;display:grid;gap:20px}
 .glass{background:#1c1c1ecc;-webkit-backdrop-filter:blur(20px);backdrop-filter:blur(20px)}
 #sliders{display:grid;gap:8px;padding:16px 20px;border-radius:28px}
+#modes{padding:3px;gap:3px;border-radius:25px;background:#0006}
+#modes button{min-height:44px;padding:0 8px;background:none;font-size:15px}
+#modes [aria-pressed=true]{background:#fff;color:#000}
 label{display:grid;grid-template-columns:3em 1fr 4.5em;gap:12px;align-items:center;font-size:15px}
 output{text-align:end;white-space:nowrap;color:#d1d1d6;font-variant-numeric:tabular-nums}
 input{width:100%;height:36px;margin:0;accent-color:#fff}
@@ -58,15 +63,19 @@ input{width:100%;height:36px;margin:0;accent-color:#fff}
   <div id="window"><div id="text"></div></div>
   <div id="count" role="status"></div>
   <div id="bottom">
-    <div id="sliders" class="glass" hidden>
+    <div id="sliders" class="glass">
+      <div id="modes" class="row" role="group" aria-label="Scrolling">
+        <button id="auto">Automatic</button>
+        <button id="voice">Follow my voice</button>
+      </div>
       <label>Speed <input id="speed" type="range" min="40" max="260" step="5" value="130"><output id="speedOut"></output></label>
-      <label>Size <input id="size" type="range" min="20" max="64" value="34"><output id="sizeOut"></output></label>
+      <label>Size <input id="size" type="range" min="20" max="80" value="34"><output id="sizeOut"></output></label>
     </div>
     <div id="controls">
       <button id="back" class="round glass" aria-label="Back to script"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></button>
       <button id="scroll" class="round glass" aria-label="Scroll" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path/></svg></button>
       <button id="record" aria-label="Record"></button>
-      <button id="adjust" class="round glass" aria-label="Speed and size" aria-expanded="false" aria-controls="sliders"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h8m4 0h4M4 16h4m4 0h8"/><circle cx="14" cy="8" r="2"/><circle cx="10" cy="16" r="2"/></svg></button>
+      <button id="adjust" class="round glass" aria-label="Speed and size" aria-expanded="true" aria-controls="sliders"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h8m4 0h4M4 16h4m4 0h8"/><circle cx="14" cy="8" r="2"/><circle cx="10" cy="16" r="2"/></svg></button>
     </div>
   </div>
 </section>
@@ -82,7 +91,10 @@ input{width:100%;height:36px;margin:0;accent-color:#fff}
 <script>
 const $ = id => document.getElementById(id);
 let stream, recorder, file, saved, timer, wakeLock;
-let pos = 0, scrolling = false, last = 0;
+let pos = 0, scrolling = false, last = 0, rate = 0;
+let audio, analyser, samples, noise = 0, quietFor = 1;
+let mode = 'auto';
+try { mode = localStorage.getItem('mode') === 'voice' ? 'voice' : 'auto'; } catch {}
 
 function show(id) {
   for (const s of document.querySelectorAll('section')) s.hidden = s.id !== id;
@@ -97,9 +109,33 @@ for (const id of ['script', 'speed', 'size']) {
   });
 }
 
+function setMode(m) {
+  mode = m;
+  try { localStorage.setItem('mode', m); } catch {}
+  for (const id of ['auto', 'voice']) $(id).ariaPressed = String(id === m);
+}
+
+function showSliders(on) {
+  $('sliders').hidden = !on;
+  $('adjust').ariaExpanded = String(on);
+}
+
+function micLevel() {
+  analyser.getFloatTimeDomainData(samples);
+  return Math.sqrt(samples.reduce((sum, x) => sum + x * x, 0) / samples.length);
+}
+
+// Speech is sound well above the room's own noise, which is learned as it goes
+// shortcut: hears that you speak, not which words, use native speech recognition for word matching
+function speaking(level, seconds) {
+  noise += (level - noise) * Math.min(1, seconds * (level < noise ? 10 : 0.05));
+  quietFor = level > Math.max(0.01, noise * 2.5) ? 0 : quietFor + seconds;
+  return quietFor < 0.4; // bridges the short gaps between words
+}
+
 function applySettings() {
   const before = $('text').offsetHeight;
-  $('text').style.fontSize = $('size').value + 'px';
+  $('window').style.fontSize = $('size').value + 'px';
   if (before) moveTo(pos * $('text').offsetHeight / before); // keep the same words in view
   $('speedOut').value = $('speed').value + ' wpm';
   $('sizeOut').value = $('size').value + ' px';
@@ -115,6 +151,9 @@ function moveTo(y) {
 function setScrolling(on) {
   scrolling = on;
   last = performance.now();
+  rate = 0;
+  quietFor = 1;
+  if (on) audio?.resume();
   $('scroll').ariaLabel = on ? 'Pause' : 'Scroll';
   $('scroll').querySelector('path').setAttribute('d', on ? 'M8 5v14M16 5v14' : 'M8 5l11 7-11 7z');
   if (on) requestAnimationFrame(step);
@@ -124,7 +163,10 @@ function step(now) {
   if (!scrolling) return;
   const words = $('script').value.trim().split(/\s+/).length;
   const pxPerSecond = $('text').offsetHeight / words * $('speed').value / 60;
-  const more = moveTo(pos + pxPerSecond * Math.max(0, now - last) / 1000);
+  const seconds = Math.min(0.1, Math.max(0, now - last) / 1000);
+  const go = mode === 'auto' || speaking(micLevel(), seconds);
+  rate += ((go ? 1 : 0) - rate) * Math.min(1, seconds * 10); // eases starts and stops
+  const more = moveTo(pos + pxPerSecond * rate * seconds);
   last = now;
   more ? requestAnimationFrame(step) : setScrolling(false);
 }
@@ -134,11 +176,13 @@ async function openCamera() {
   if (!$('script').value.trim()) { $('msg').textContent = 'Write your script first.'; return; }
   $('open').disabled = true;
   try {
+    audio = new AudioContext(); // before the await, while the tap still counts
     stream = await navigator.mediaDevices.getUserMedia({
       audio: true,
       video: { facingMode: 'user', width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } },
     });
   } catch (e) {
+    audio?.close();
     show('edit');
     $('msg').textContent = !navigator.mediaDevices ? 'The camera needs a secure https:// address.'
       : e.name === 'NotAllowedError' ? 'Camera or microphone is blocked. Allow both for this site in Safari settings, then try again.'
@@ -146,9 +190,14 @@ async function openCamera() {
     return;
   } finally { $('open').disabled = false; }
   stream.getVideoTracks()[0].onended = () => { if (recorder?.state !== 'recording') closeCamera(); };
+  analyser = audio.createAnalyser();
+  samples = new Float32Array(analyser.fftSize);
+  audio.createMediaStreamSource(stream).connect(analyser);
+  noise = 0;
   $('live').srcObject = stream;
   $('text').textContent = $('script').value.trim();
   show('camera');
+  showSliders(true);
   idle();
   applySettings();
   moveTo(0);
@@ -175,6 +224,8 @@ function closeCamera(next = 'edit') {
   idle();
   setScrolling(false);
   stream?.getTracks().forEach(t => t.stop());
+  audio?.close();
+  audio = null;
   $('live').srcObject = null;
   wakeLock?.release();
   wakeLock = null;
@@ -212,6 +263,7 @@ function startRecording() {
     return;
   }
   recordButton('Stop');
+  showSliders(false);
   setScrolling(true);
 }
 
@@ -252,7 +304,9 @@ $('open').onclick = openCamera;
 $('back').onclick = () => closeCamera();
 $('scroll').onclick = () => setScrolling(!scrolling);
 $('record').onclick = recordTapped;
-$('adjust').onclick = () => { $('adjust').ariaExpanded = String(!($('sliders').hidden = !$('sliders').hidden)); };
+$('adjust').onclick = () => showSliders($('sliders').hidden);
+$('auto').onclick = () => setMode('auto');
+$('voice').onclick = () => setMode('voice');
 $('save').onclick = save;
 $('retake').onclick = retake;
 addEventListener('beforeunload', e => { if (file && !saved) e.preventDefault(); });
@@ -274,6 +328,7 @@ $('window').onpointerup = $('window').onpointercancel = () => {
   setScrolling(drag.moved ? drag.was : !drag.was);
   drag = null;
 };
+setMode(mode);
 applySettings();
 </script>
 </body>
